@@ -8,13 +8,18 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Get the hand model
+        run: |
+          mkdir -p Models
+          curl -fL -o Models/hand_landmarker.task https://raw.githubusercontent.com/Ahyildiz/HighThree/f9a9b79f77f21b6806a73b25ec896716ed56fc0b/app/src/main/assets/hand_landmarker.task
       - name: Generate Xcode project
         run: |
           brew install xcodegen
           xcodegen generate
+          pod install --repo-update
       - name: Build without signing
         run: |
-          xcodebuild -project HighThree.xcodeproj -scheme HighThree \
+          xcodebuild -workspace HighThree.xcworkspace -scheme HighThree \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
       - name: Package IPA
