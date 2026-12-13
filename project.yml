@@ -6,7 +6,10 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
-    sources: [Sources]
+    sources:
+      - path: Sources
+      - path: Models/hand_landmarker.task
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
@@ -17,3 +20,4 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.abdullahsh.highthree
         TARGETED_DEVICE_FAMILY: "1"
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
