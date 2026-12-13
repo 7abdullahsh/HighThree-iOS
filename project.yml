@@ -1,0 +1,19 @@
+name: HighThree
+options:
+  bundleIdPrefix: com.abdullahsh
+targets:
+  HighThree:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [Sources]
+    info:
+      path: Info.plist
+      properties:
+        NSCameraUsageDescription: High Three uses the camera to track your hand.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.abdullahsh.highthree
+        TARGETED_DEVICE_FAMILY: "1"
