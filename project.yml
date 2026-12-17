@@ -10,6 +10,8 @@ targets:
       - path: Sources
       - path: Models/hand_landmarker.task
         buildPhase: resources
+      - path: Models/hand_landmarks_detector.tflite
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
@@ -21,3 +23,4 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.abdullahsh.highthree
         TARGETED_DEVICE_FAMILY: "1"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
+        SWIFT_VERSION: "5.0"
