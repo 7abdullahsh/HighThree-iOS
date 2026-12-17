@@ -6,7 +6,12 @@ import simd
 @main
 struct HighThreeApp: App {
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup {
+            TabView {
+                ContentView().tabItem { Label("Live", systemImage: "hand.raised") }
+                FrameBenchView().tabItem { Label("Frames", systemImage: "photo.stack") }
+            }
+        }
     }
 }
 
