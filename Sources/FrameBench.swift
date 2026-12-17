@@ -1,7 +1,6 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-import TensorFlowLite
 
 // Gloved-hand tracker benchmark: runs the tracker on recorded JPEG frames, on the phone,
 // and reports speed (ms per frame) and how often the hand is found.
@@ -87,7 +86,7 @@ func makeCrop(_ img: Frame, cx: Float, cy: Float, size: Float, upDeg: Float, out
 // MARK: - Landmark model
 
 final class LandmarkModel {
-    private let interpreter: Interpreter
+    private var interpreter: OpaquePointer
     private var input = [Float](repeating: 0, count: 224 * 224 * 3)
     private(set) var calls = 0
 
@@ -96,29 +95,39 @@ final class LandmarkModel {
             throw NSError(domain: "HighThree", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "hand_landmarks_detector.tflite is missing from the app"])
         }
-        var options = Interpreter.Options()
-        options.threadCount = 2
-        interpreter = try Interpreter(modelPath: path, options: options)
-        try interpreter.allocateTensors()
+        guard let model = TfLiteModelCreateFromFile(path) else {
+            throw NSError(domain: "HighThree", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not load the model"])
+        }
+        let options = TfLiteInterpreterOptionsCreate()
+        TfLiteInterpreterOptionsSetNumThreads(options, 2)
+        guard let interp = TfLiteInterpreterCreate(model, options) else {
+            throw NSError(domain: "HighThree", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not create the interpreter"])
+        }
+        interpreter = interp
+        if TfLiteInterpreterAllocateTensors(interp) != 0 {
+            throw NSError(domain: "HighThree", code: 4, userInfo: [NSLocalizedDescriptionKey: "Could not allocate tensors"])
+        }
     }
 
     /// Returns 21 landmarks in image pixels and the hand-presence probability.
     func run(_ img: Frame, cx: Float, cy: Float, size: Float, upDeg: Float) -> ([Pt], Float)? {
         makeCrop(img, cx: cx, cy: cy, size: size, upDeg: upDeg, out: &input)
-        let data = input.withUnsafeBufferPointer { Data(buffer: $0) }
+        guard let inTensor = TfLiteInterpreterGetInputTensor(interpreter, 0) else { return nil }
+        let copied = input.withUnsafeBytes { TfLiteTensorCopyFromBuffer(inTensor, $0.baseAddress, $0.count) }
+        if copied != 0 || TfLiteInterpreterInvoke(interpreter) != 0 { return nil }
+        calls += 1
         do {
-            try interpreter.copy(data, toInputAt: 0)
-            try interpreter.invoke()
-            calls += 1
             // Outputs: landmarks (63 floats), presence (1), handedness (1), world landmarks (63).
             var landmarks: [Float]?
             var scalars: [Float] = []
-            for i in 0..<4 {
-                let tensor = try interpreter.output(at: i)
-                let values: [Float] = tensor.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-                if values.count == 63 {
+            for i in 0..<Int(TfLiteInterpreterGetOutputTensorCount(interpreter)) {
+                guard let tensor = TfLiteInterpreterGetOutputTensor(interpreter, Int32(i)) else { continue }
+                let count = TfLiteTensorByteSize(tensor) / 4
+                var values = [Float](repeating: 0, count: count)
+                _ = values.withUnsafeMutableBytes { TfLiteTensorCopyToBuffer(tensor, $0.baseAddress, $0.count) }
+                if count == 63 {
                     if landmarks == nil { landmarks = values }
-                } else if values.count == 1 {
+                } else if count == 1 {
                     scalars.append(values[0])
                 }
             }
@@ -134,8 +143,6 @@ final class LandmarkModel {
                 pts.append(Pt(x: cx + a * c - b * s, y: cy + a * s + b * c))
             }
             return (pts, presence)
-        } catch {
-            return nil
         }
     }
 }
