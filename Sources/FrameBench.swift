@@ -1,0 +1,491 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+import TensorFlowLite
+
+// Gloved-hand tracker benchmark: runs the tracker on recorded JPEG frames, on the phone,
+// and reports speed (ms per frame) and how often the hand is found.
+//
+// Method: MediaPipe's hand-landmark model on a rotated crop. The palm detector is skipped,
+// because it never fires on gloves. A crop is found from glove-coloured blobs (blue or dark)
+// only when the hand is lost; afterwards the crop comes from the previous landmarks.
+
+struct Pt { var x: Float; var y: Float }
+
+struct Frame {
+    let w: Int
+    let h: Int
+    var px: [UInt8] // RGBA, upright, row 0 = top
+}
+
+// MARK: - Loading
+
+func loadUpright(_ url: URL) -> (Frame, UIImage)? {
+    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+    // Raw camera frames are landscape and must be turned 90 degrees clockwise.
+    let ui = UIImage(cgImage: cg, scale: 1, orientation: .right)
+    let size = CGSize(width: cg.height, height: cg.width)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    let upright = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+        ui.draw(in: CGRect(origin: .zero, size: size))
+    }
+    guard let ucg = upright.cgImage else { return nil }
+    let w = ucg.width, h = ucg.height
+    var px = [UInt8](repeating: 0, count: w * h * 4)
+    let ok: Bool = px.withUnsafeMutableBytes { raw in
+        guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        ctx.draw(ucg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    if !ok { return nil }
+    return (Frame(w: w, h: h, px: px), upright)
+}
+
+// MARK: - Crop
+
+/// Square crop of `size` px centred on (cx, cy), turned so that the image direction `upDeg`
+/// (degrees clockwise from image-up) points up in the 224 x 224 output. RGB floats in 0...1.
+func makeCrop(_ img: Frame, cx: Float, cy: Float, size: Float, upDeg: Float, out: inout [Float]) {
+    let th = upDeg * Float.pi / 180
+    let c = cos(th), s = sin(th)
+    let sc = 224 / size
+    let w = img.w, h = img.h
+    let maxX = Float(w - 1), maxY = Float(h - 1)
+    img.px.withUnsafeBufferPointer { p in
+        out.withUnsafeMutableBufferPointer { o in
+            var k = 0
+            for v in 0..<224 {
+                let b = (Float(v) + 0.5 - 112) / sc
+                for u in 0..<224 {
+                    let a = (Float(u) + 0.5 - 112) / sc
+                    var x = cx + a * c - b * s - 0.5
+                    var y = cy + a * s + b * c - 0.5
+                    x = min(max(x, 0), maxX)
+                    y = min(max(y, 0), maxY)
+                    let x0 = Int(x), y0 = Int(y)
+                    let x1 = min(x0 + 1, w - 1), y1 = min(y0 + 1, h - 1)
+                    let fx = x - Float(x0), fy = y - Float(y0)
+                    let i00 = (y0 * w + x0) * 4, i10 = (y0 * w + x1) * 4
+                    let i01 = (y1 * w + x0) * 4, i11 = (y1 * w + x1) * 4
+                    for ch in 0..<3 {
+                        let top = Float(p[i00 + ch]) * (1 - fx) + Float(p[i10 + ch]) * fx
+                        let bottom = Float(p[i01 + ch]) * (1 - fx) + Float(p[i11 + ch]) * fx
+                        o[k] = (top * (1 - fy) + bottom * fy) / 255
+                        k += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Landmark model
+
+final class LandmarkModel {
+    private let interpreter: Interpreter
+    private var input = [Float](repeating: 0, count: 224 * 224 * 3)
+    private(set) var calls = 0
+
+    init() throws {
+        guard let path = Bundle.main.path(forResource: "hand_landmarks_detector", ofType: "tflite") else {
+            throw NSError(domain: "HighThree", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "hand_landmarks_detector.tflite is missing from the app"])
+        }
+        var options = Interpreter.Options()
+        options.threadCount = 2
+        interpreter = try Interpreter(modelPath: path, options: options)
+        try interpreter.allocateTensors()
+    }
+
+    /// Returns 21 landmarks in image pixels and the hand-presence probability.
+    func run(_ img: Frame, cx: Float, cy: Float, size: Float, upDeg: Float) -> ([Pt], Float)? {
+        makeCrop(img, cx: cx, cy: cy, size: size, upDeg: upDeg, out: &input)
+        let data = input.withUnsafeBufferPointer { Data(buffer: $0) }
+        do {
+            try interpreter.copy(data, toInputAt: 0)
+            try interpreter.invoke()
+            calls += 1
+            // Outputs: landmarks (63 floats), presence (1), handedness (1), world landmarks (63).
+            var landmarks: [Float]?
+            var scalars: [Float] = []
+            for i in 0..<4 {
+                let tensor = try interpreter.output(at: i)
+                let values: [Float] = tensor.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                if values.count == 63 {
+                    if landmarks == nil { landmarks = values }
+                } else if values.count == 1 {
+                    scalars.append(values[0])
+                }
+            }
+            guard let lm = landmarks, let presence = scalars.first else { return nil }
+            let th = upDeg * Float.pi / 180
+            let c = cos(th), s = sin(th)
+            let sc = size / 224
+            var pts: [Pt] = []
+            pts.reserveCapacity(21)
+            for i in 0..<21 {
+                let a = (lm[i * 3] - 112) * sc
+                let b = (lm[i * 3 + 1] - 112) * sc
+                pts.append(Pt(x: cx + a * c - b * s, y: cy + a * s + b * c))
+            }
+            return (pts, presence)
+        } catch {
+            return nil
+        }
+    }
+}
+
+// MARK: - Seeding from glove-coloured blobs
+
+struct Seed {
+    var cx: Float
+    var cy: Float
+    var size: Float
+    var up: Float
+    var kind: String
+}
+
+func findSeeds(_ img: Frame) -> [Seed] {
+    let step = 4
+    let w = img.w / step, h = img.h / step
+    var blue = [UInt8](repeating: 0, count: w * h)
+    var dark = [UInt8](repeating: 0, count: w * h)
+    for y in 0..<h {
+        for x in 0..<w {
+            let i = ((y * step + 2) * img.w + (x * step + 2)) * 4
+            let r = Float(img.px[i]) / 255, g = Float(img.px[i + 1]) / 255, b = Float(img.px[i + 2]) / 255
+            let v = max(r, g, b), mn = min(r, g, b)
+            let d = v - mn
+            let s = v > 0 ? d / v : 0
+            var hue: Float = 0
+            if d > 0 {
+                if v == r { hue = 60 * (((g - b) / d).truncatingRemainder(dividingBy: 6)) }
+                else if v == g { hue = 60 * ((b - r) / d + 2) }
+                else { hue = 60 * ((r - g) / d + 4) }
+                if hue < 0 { hue += 360 }
+            }
+            if hue >= 190 && hue <= 260 && s > 0.43 && v > 0.235 { blue[y * w + x] = 1 }
+            if v < 0.216 && s < 0.43 { dark[y * w + x] = 1 }
+        }
+    }
+    var seeds: [Seed] = []
+    for (name, mask) in [("blue", blue), ("dark", dark)] {
+        let closed = close3x3(mask, w, h)
+        for blob in largestBlobs(closed, w, h, minFrac: 0.012, maxFrac: 0.45, count: 2) {
+            // principal axis
+            let n = Float(blob.count)
+            var mx: Float = 0, my: Float = 0
+            for p in blob { mx += Float(p.0); my += Float(p.1) }
+            mx /= n; my /= n
+            var sxx: Float = 0, syy: Float = 0, sxy: Float = 0
+            for p in blob {
+                let dx = Float(p.0) - mx, dy = Float(p.1) - my
+                sxx += dx * dx; syy += dy * dy; sxy += dx * dy
+            }
+            let ang = 0.5 * atan2(2 * sxy, sxx - syy)
+            let ax = cos(ang), ay = sin(ang)
+            var lo: Float = .greatestFiniteMagnitude, hi: Float = -.greatestFiniteMagnitude
+            for p in blob {
+                let t = (Float(p.0) - mx) * ax + (Float(p.1) - my) * ay
+                lo = min(lo, t); hi = max(hi, t)
+            }
+            let ext = (hi - lo) * Float(step)
+            let cx = (mx + 0.5) * Float(step), cy = (my + 0.5) * Float(step)
+            for sgn: Float in [1, -1] {
+                let dx = ax * sgn, dy = ay * sgn
+                let up = atan2(dx, -dy) * 180 / Float.pi
+                seeds.append(Seed(cx: cx + dx * 0.12 * ext, cy: cy + dy * 0.12 * ext,
+                                  size: max(ext * 1.35, 120), up: up, kind: name))
+            }
+        }
+    }
+    return seeds
+}
+
+func close3x3(_ m: [UInt8], _ w: Int, _ h: Int) -> [UInt8] {
+    func pass(_ src: [UInt8], dilate: Bool) -> [UInt8] {
+        var dst = [UInt8](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                var hit = dilate ? false : true
+                for dy in -1...1 {
+                    for dx in -1...1 {
+                        let xx = x + dx, yy = y + dy
+                        let v: UInt8 = (xx >= 0 && xx < w && yy >= 0 && yy < h) ? src[yy * w + xx] : 0
+                        if dilate { if v == 1 { hit = true } } else { if v == 0 { hit = false } }
+                    }
+                }
+                dst[y * w + x] = hit ? 1 : 0
+            }
+        }
+        return dst
+    }
+    return pass(pass(m, dilate: true), dilate: false)
+}
+
+func largestBlobs(_ m: [UInt8], _ w: Int, _ h: Int, minFrac: Float, maxFrac: Float, count: Int) -> [[(Int, Int)]] {
+    var seen = [Bool](repeating: false, count: w * h)
+    var blobs: [[(Int, Int)]] = []
+    let total = Float(w * h)
+    for start in 0..<(w * h) where m[start] == 1 && !seen[start] {
+        var stack = [start]
+        seen[start] = true
+        var pixels: [(Int, Int)] = []
+        while let cur = stack.popLast() {
+            let x = cur % w, y = cur / w
+            pixels.append((x, y))
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let xx = x + dx, yy = y + dy
+                if xx < 0 || xx >= w || yy < 0 || yy >= h { continue }
+                let j = yy * w + xx
+                if m[j] == 1 && !seen[j] { seen[j] = true; stack.append(j) }
+            }
+        }
+        let frac = Float(pixels.count) / total
+        if frac > minFrac && frac < maxFrac { blobs.append(pixels) }
+    }
+    return Array(blobs.sorted { $0.count > $1.count }.prefix(count))
+}
+
+// MARK: - Tracker
+
+enum TrackStatus: String { case track, acquire, lost }
+
+/// Crop (centre, size, rotation) from the previous landmarks: wrist -> middle-finger knuckle points up.
+func roiFrom(_ pts: [Pt]) -> (Float, Float, Float, Float) {
+    let v = Pt(x: pts[9].x - pts[0].x, y: pts[9].y - pts[0].y)
+    let up = atan2(v.x, -v.y)
+    var mx: Float = 0, my: Float = 0
+    for p in pts { mx += p.x; my += p.y }
+    mx /= 21; my /= 21
+    let c = cos(up), s = sin(up)
+    var aLo: Float = .greatestFiniteMagnitude, aHi: Float = -.greatestFiniteMagnitude
+    var bLo: Float = .greatestFiniteMagnitude, bHi: Float = -.greatestFiniteMagnitude
+    for p in pts {
+        let dx = p.x - mx, dy = p.y - my
+        let a = dx * c + dy * s
+        let b = -dx * s + dy * c
+        aLo = min(aLo, a); aHi = max(aHi, a); bLo = min(bLo, b); bHi = max(bHi, b)
+    }
+    let size = max(60, max(aHi - aLo, bHi - bLo) * 1.5)
+    return (mx + s * 0.1 * size, my - c * 0.1 * size, size, up * 180 / Float.pi)
+}
+
+final class GloveTracker {
+    let model: LandmarkModel
+    var previous: [Pt]?
+    var lostCount = 0
+    var cursor = 0
+    let acquireThreshold: Float = 0.8
+    let trackThreshold: Float = 0.5
+    /// At most this many model calls are spent searching in one frame, so one bad frame cannot stall the stream.
+    let searchBudget = 3
+
+    init(model: LandmarkModel) { self.model = model }
+
+    func update(_ img: Frame) -> ([Pt]?, TrackStatus, Float) {
+        if let prev = previous {
+            let (cx, cy, size, up) = roiFrom(prev)
+            if let (pts, p) = model.run(img, cx: cx, cy: cy, size: size, upDeg: up), p >= trackThreshold {
+                previous = pts
+                lostCount = 0
+                return (pts, .track, p)
+            }
+            previous = nil
+        }
+        // Search. Candidates: blob seeds, then a rotation grid around the first blob.
+        let seeds = findSeeds(img)
+        var candidates: [(Float, Float, Float, Float)] = seeds.prefix(4).map { ($0.cx, $0.cy, max($0.size, 120), $0.up) }
+        if let first = seeds.first {
+            for d: Float in [90, 180, 270, 45, 135, 225, 315] {
+                candidates.append((first.cx, first.cy, max(first.size, 120), first.up + d))
+            }
+        }
+        var best: ([Pt], Float)?
+        if !candidates.isEmpty {
+            let n = min(searchBudget, candidates.count)
+            for k in 0..<n {
+                let c = candidates[(cursor + k) % candidates.count]
+                if let (pts, p) = model.run(img, cx: c.0, cy: c.1, size: c.2, upDeg: c.3), p >= acquireThreshold {
+                    if best == nil || p > best!.1 { best = (pts, p) }
+                    if p > 0.95 { break }
+                }
+            }
+            cursor = (cursor + n) % candidates.count
+        }
+        if let (pts, p) = best {
+            let (cx, cy, size, up) = roiFrom(pts)
+            var final = pts, presence = p
+            if let (pts2, p2) = model.run(img, cx: cx, cy: cy, size: size, upDeg: up), p2 >= trackThreshold {
+                final = pts2; presence = max(p, p2)
+            }
+            previous = final
+            lostCount = 0
+            return (final, .acquire, presence)
+        }
+        lostCount += 1
+        return (nil, .lost, 0)
+    }
+}
+
+// MARK: - Benchmark runner
+
+let skeletonEdges: [(Int, Int)] = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10),
+                                   (10, 11), (11, 12), (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (17, 18),
+                                   (18, 19), (19, 20), (0, 17)]
+
+func drawOverlay(_ base: UIImage, _ pts: [Pt]?) -> UIImage {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    return UIGraphicsImageRenderer(size: base.size, format: format).image { ctx in
+        base.draw(at: .zero)
+        let g = ctx.cgContext
+        if let pts = pts {
+            g.setStrokeColor(UIColor.green.cgColor)
+            g.setLineWidth(3)
+            for (a, b) in skeletonEdges {
+                g.move(to: CGPoint(x: CGFloat(pts[a].x), y: CGFloat(pts[a].y)))
+                g.addLine(to: CGPoint(x: CGFloat(pts[b].x), y: CGFloat(pts[b].y)))
+            }
+            g.strokePath()
+        } else {
+            let text = "LOST" as NSString
+            text.draw(at: CGPoint(x: 20, y: 20), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 60),
+                                                                  .foregroundColor: UIColor.red])
+        }
+    }
+}
+
+@MainActor
+final class Bench: ObservableObject {
+    @Published var summary = "Choose a recording folder (it contains a frames folder)."
+    @Published var progress = ""
+    @Published var overlay: UIImage?
+    @Published var csvURL: URL?
+    @Published var running = false
+
+    func run(folder: URL) {
+        running = true
+        csvURL = nil
+        summary = "Starting..."
+        Task.detached(priority: .userInitiated) { [weak self] in
+            await self?.process(folder: folder)
+        }
+    }
+
+    nonisolated private func process(folder: URL) async {
+        let accessed = folder.startAccessingSecurityScopedResource()
+        defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
+
+        var framesDir = folder.appendingPathComponent("frames")
+        if !FileManager.default.fileExists(atPath: framesDir.path) { framesDir = folder }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: framesDir.path) else {
+            await finish("Could not read the folder.")
+            return
+        }
+        let files = names.filter { $0.lowercased().hasSuffix(".jpg") }.sorted()
+        if files.isEmpty { await finish("No .jpg frames found."); return }
+
+        let tracker: GloveTracker
+        do { tracker = GloveTracker(model: try LandmarkModel()) } catch {
+            await finish("Model error: \(error.localizedDescription)")
+            return
+        }
+
+        var times: [Double] = []
+        var decodeTimes: [Double] = []
+        var calls: [Int] = []
+        var counts: [TrackStatus: Int] = [.track: 0, .acquire: 0, .lost: 0]
+        var rows = ["idx,file,status,ms,model_calls,presence," + (0..<21).map { "x\($0),y\($0)" }.joined(separator: ",")]
+
+        for (index, file) in files.enumerated() {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            guard let (frame, ui) = loadUpright(framesDir.appendingPathComponent(file)) else { continue }
+            let t1 = CFAbsoluteTimeGetCurrent()
+            let callsBefore = tracker.model.calls
+            let (pts, status, presence) = tracker.update(frame)
+            let t2 = CFAbsoluteTimeGetCurrent()
+
+            decodeTimes.append((t1 - t0) * 1000)
+            times.append((t2 - t1) * 1000)
+            calls.append(tracker.model.calls - callsBefore)
+            counts[status, default: 0] += 1
+
+            var row = "\(index),\(file),\(status.rawValue),\(String(format: "%.1f", (t2 - t1) * 1000)),\(calls.last!),\(String(format: "%.2f", presence))"
+            if let pts = pts {
+                for p in pts { row += ",\(String(format: "%.4f", p.x / Float(frame.w))),\(String(format: "%.4f", p.y / Float(frame.h)))" }
+            } else {
+                row += String(repeating: ",", count: 42)
+            }
+            rows.append(row)
+
+            if index % 8 == 0 || index == files.count - 1 {
+                let image = drawOverlay(ui, pts)
+                let done = index + 1
+                let found = counts[.track]! + counts[.acquire]!
+                let text = "Frame \(done) / \(files.count)   hand found \(100 * found / done)%   last \(String(format: "%.0f", times.last!)) ms"
+                await MainActor.run { self.progress = text; self.overlay = image }
+            }
+        }
+
+        let sorted = times.sorted()
+        let mean = times.reduce(0, +) / Double(times.count)
+        let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+        let n = times.count
+        let found = counts[.track]! + counts[.acquire]!
+        let over = times.filter { $0 > 33.3 }.count
+        let summaryText = """
+        Frames: \(n)
+        Hand found: \(100 * found / n)%   (track \(counts[.track]!), acquire \(counts[.acquire]!), lost \(counts[.lost]!))
+        Tracker time per frame: mean \(String(format: "%.1f", mean)) ms, median \(String(format: "%.1f", sorted[n / 2])) ms, p95 \(String(format: "%.1f", p95)) ms, max \(String(format: "%.0f", sorted.last!)) ms
+        Frames over 33 ms: \(over) (\(100 * over / n)%)
+        Model calls per frame: mean \(String(format: "%.2f", Double(calls.reduce(0, +)) / Double(n))), max \(calls.max() ?? 0)
+        JPEG decode (not part of live use): mean \(String(format: "%.1f", decodeTimes.reduce(0, +) / Double(n))) ms
+        """
+
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let url = docs.appendingPathComponent("tracker_\(folder.lastPathComponent)_\(Int(Date().timeIntervalSince1970)).csv")
+        try? rows.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+        await MainActor.run {
+            self.summary = summaryText
+            self.csvURL = url
+            self.running = false
+        }
+    }
+
+    nonisolated private func finish(_ message: String) async {
+        await MainActor.run { self.summary = message; self.running = false }
+    }
+}
+
+struct FrameBenchView: View {
+    @StateObject private var bench = Bench()
+    @State private var picking = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Glove tracker on recorded frames").font(.headline)
+                Button("Choose recording folder") { picking = true }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(bench.running)
+                if bench.running { ProgressView() }
+                Text(bench.progress).font(.system(.footnote, design: .monospaced))
+                Text(bench.summary).font(.system(.footnote, design: .monospaced))
+                if let url = bench.csvURL { ShareLink("Share landmarks CSV", item: url) }
+                if let image = bench.overlay {
+                    Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 420)
+                }
+            }
+            .padding()
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+            if case .success(let url) = result { bench.run(folder: url) }
+        }
+    }
+}
