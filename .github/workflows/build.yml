@@ -12,6 +12,12 @@ jobs:
         run: |
           mkdir -p Models
           curl -fL -o Models/hand_landmarker.task https://raw.githubusercontent.com/Ahyildiz/HighThree/f9a9b79f77f21b6806a73b25ec896716ed56fc0b/app/src/main/assets/hand_landmarker.task
+          python3 - <<'PYEOF'
+          import zipfile, io
+          data = open('Models/hand_landmarker.task', 'rb').read()
+          z = zipfile.ZipFile(io.BytesIO(data))
+          open('Models/hand_landmarks_detector.tflite', 'wb').write(z.read('hand_landmarks_detector.tflite'))
+          PYEOF
       - name: Generate Xcode project
         run: |
           brew install xcodegen
