@@ -154,12 +154,23 @@ struct Seed {
     var cy: Float
     var size: Float
     var up: Float
-    var kind: String
 }
 
-func findSeeds(_ img: Frame) -> [Seed] {
+/// Glove-colour masks at quarter resolution.
+struct Masks {
     let step = 4
+    var w = 0
+    var h = 0
+    var blue: [UInt8] = []
+    var dark: [UInt8] = []
+    func mask(_ kind: String) -> [UInt8] { kind == "blue" ? blue : dark }
+}
+
+func buildMasks(_ img: Frame) -> Masks {
+    var m = Masks()
+    let step = m.step
     let w = img.w / step, h = img.h / step
+    m.w = w; m.h = h
     var blue = [UInt8](repeating: 0, count: w * h)
     var dark = [UInt8](repeating: 0, count: w * h)
     for y in 0..<h {
@@ -168,7 +179,7 @@ func findSeeds(_ img: Frame) -> [Seed] {
             let r = Float(img.px[i]) / 255, g = Float(img.px[i + 1]) / 255, b = Float(img.px[i + 2]) / 255
             let v = max(r, g, b), mn = min(r, g, b)
             let d = v - mn
-            let s = v > 0 ? d / v : 0
+            let sat = v > 0 ? d / v : 0
             var hue: Float = 0
             if d > 0 {
                 if v == r { hue = 60 * (((g - b) / d).truncatingRemainder(dividingBy: 6)) }
@@ -176,42 +187,80 @@ func findSeeds(_ img: Frame) -> [Seed] {
                 else { hue = 60 * ((r - g) / d + 4) }
                 if hue < 0 { hue += 360 }
             }
-            if hue >= 190 && hue <= 260 && s > 0.43 && v > 0.235 { blue[y * w + x] = 1 }
-            if v < 0.216 && s < 0.43 { dark[y * w + x] = 1 }
+            if hue >= 190 && hue <= 260 && sat > 0.43 && v > 0.235 { blue[y * w + x] = 1 }
+            if v < 0.216 && sat < 0.43 { dark[y * w + x] = 1 }
         }
     }
+    m.blue = close3x3(blue, w, h)
+    m.dark = close3x3(dark, w, h)
+    return m
+}
+
+/// Candidate crops from the two largest blobs of one colour. Each blob gives two candidates (the axis can point either way).
+func seedsFor(_ kind: String, _ masks: Masks) -> [Seed] {
     var seeds: [Seed] = []
-    for (name, mask) in [("blue", blue), ("dark", dark)] {
-        let closed = close3x3(mask, w, h)
-        for blob in largestBlobs(closed, w, h, minFrac: 0.012, maxFrac: 0.45, count: 2) {
-            // principal axis
-            let n = Float(blob.count)
-            var mx: Float = 0, my: Float = 0
-            for p in blob { mx += Float(p.0); my += Float(p.1) }
-            mx /= n; my /= n
-            var sxx: Float = 0, syy: Float = 0, sxy: Float = 0
-            for p in blob {
-                let dx = Float(p.0) - mx, dy = Float(p.1) - my
-                sxx += dx * dx; syy += dy * dy; sxy += dx * dy
-            }
-            let ang = 0.5 * atan2(2 * sxy, sxx - syy)
-            let ax = cos(ang), ay = sin(ang)
-            var lo: Float = .greatestFiniteMagnitude, hi: Float = -.greatestFiniteMagnitude
-            for p in blob {
-                let t = (Float(p.0) - mx) * ax + (Float(p.1) - my) * ay
-                lo = min(lo, t); hi = max(hi, t)
-            }
-            let ext = (hi - lo) * Float(step)
-            let cx = (mx + 0.5) * Float(step), cy = (my + 0.5) * Float(step)
-            for sgn: Float in [1, -1] {
-                let dx = ax * sgn, dy = ay * sgn
-                let up = atan2(dx, -dy) * 180 / Float.pi
-                seeds.append(Seed(cx: cx + dx * 0.12 * ext, cy: cy + dy * 0.12 * ext,
-                                  size: max(ext * 1.35, 120), up: up, kind: name))
-            }
+    let step = Float(masks.step)
+    for blob in largestBlobs(masks.mask(kind), masks.w, masks.h, minFrac: 0.012, maxFrac: 0.45, count: 2) {
+        let n = Float(blob.count)
+        var mx: Float = 0, my: Float = 0
+        for p in blob { mx += Float(p.0); my += Float(p.1) }
+        mx /= n; my /= n
+        var sxx: Float = 0, syy: Float = 0, sxy: Float = 0
+        for p in blob {
+            let dx = Float(p.0) - mx, dy = Float(p.1) - my
+            sxx += dx * dx; syy += dy * dy; sxy += dx * dy
+        }
+        let ang = 0.5 * atan2(2 * sxy, sxx - syy)
+        let ax = cos(ang), ay = sin(ang)
+        var lo: Float = .greatestFiniteMagnitude, hi: Float = -.greatestFiniteMagnitude
+        for p in blob {
+            let t = (Float(p.0) - mx) * ax + (Float(p.1) - my) * ay
+            lo = min(lo, t); hi = max(hi, t)
+        }
+        let ext = (hi - lo) * step
+        let cx = (mx + 0.5) * step, cy = (my + 0.5) * step
+        for sgn: Float in [1, -1] {
+            let dx = ax * sgn, dy = ay * sgn
+            seeds.append(Seed(cx: cx + dx * 0.12 * ext, cy: cy + dy * 0.12 * ext,
+                              size: max(ext * 1.35, 120), up: atan2(dx, -dy) * 180 / Float.pi))
         }
     }
     return seeds
+}
+
+/// Fraction of the 21 landmarks that sit on (or next to) glove-coloured pixels.
+func colourFraction(_ pts: [Pt], _ masks: Masks, _ kind: String) -> Float {
+    let m = masks.mask(kind)
+    let step = Float(masks.step)
+    var good = 0
+    for p in pts {
+        let xi = Int(p.x / step), yi = Int(p.y / step)
+        var hit = false
+        for dy in -2...2 {
+            for dx in -2...2 {
+                let x = xi + dx, y = yi + dy
+                if x >= 0 && x < masks.w && y >= 0 && y < masks.h && m[y * masks.w + x] == 1 { hit = true }
+            }
+        }
+        if hit { good += 1 }
+    }
+    return Float(good) / 21
+}
+
+/// Finger bone length compared with palm length: rejects crumpled or impossible skeletons.
+func shapeOK(_ pts: [Pt]) -> Bool {
+    let palm = hypot(pts[9].x - pts[0].x, pts[9].y - pts[0].y)
+    if palm < 15 { return false }
+    let mid = hypot(pts[12].x - pts[9].x, pts[12].y - pts[9].y)
+    let ratio = mid / palm
+    return ratio > 0.3 && ratio < 1.6
+}
+
+func angleDiff(_ a: Float, _ b: Float) -> Float {
+    var d = (a - b).truncatingRemainder(dividingBy: 360)
+    if d > 180 { d -= 360 }
+    if d < -180 { d += 360 }
+    return abs(d)
 }
 
 func close3x3(_ m: [UInt8], _ w: Int, _ h: Int) -> [UInt8] {
@@ -286,56 +335,55 @@ func roiFrom(_ pts: [Pt]) -> (Float, Float, Float, Float) {
 final class GloveTracker {
     let model: LandmarkModel
     var previous: [Pt]?
-    var lostCount = 0
-    var cursor = 0
-    let acquireThreshold: Float = 0.8
-    let trackThreshold: Float = 0.5
+    var kind: String?          // glove colour that worked last time
+    var lastUp: Float?         // last known hand direction
+    let acquireThreshold: Float = 0.5
+    let trackThreshold: Float = 0.3
+    let colourThreshold: Float = 0.6
     /// At most this many model calls are spent searching in one frame, so one bad frame cannot stall the stream.
     let searchBudget = 3
 
     init(model: LandmarkModel) { self.model = model }
 
     func update(_ img: Frame) -> ([Pt]?, TrackStatus, Float) {
+        // 1. Follow the hand from the previous landmarks.
         if let prev = previous {
             let (cx, cy, size, up) = roiFrom(prev)
-            if let (pts, p) = model.run(img, cx: cx, cy: cy, size: size, upDeg: up), p >= trackThreshold {
+            if let (pts, p) = model.run(img, cx: cx, cy: cy, size: size, upDeg: up), p >= trackThreshold, shapeOK(pts) {
                 previous = pts
-                lostCount = 0
+                lastUp = up
                 return (pts, .track, p)
             }
             previous = nil
         }
-        // Search. Candidates: blob seeds, then a rotation grid around the first blob.
-        let seeds = findSeeds(img)
-        var candidates: [(Float, Float, Float, Float)] = seeds.prefix(4).map { ($0.cx, $0.cy, max($0.size, 120), $0.up) }
-        if let first = seeds.first {
-            for d: Float in [90, 180, 270, 45, 135, 225, 315] {
-                candidates.append((first.cx, first.cy, max(first.size, 120), first.up + d))
-            }
-        }
-        var best: ([Pt], Float)?
-        if !candidates.isEmpty {
-            let n = min(searchBudget, candidates.count)
-            for k in 0..<n {
-                let c = candidates[(cursor + k) % candidates.count]
-                if let (pts, p) = model.run(img, cx: c.0, cy: c.1, size: c.2, upDeg: c.3), p >= acquireThreshold {
-                    if best == nil || p > best!.1 { best = (pts, p) }
-                    if p > 0.95 { break }
+        // 2. Lost: look for the glove colour. Try the colour that worked last time first,
+        //    and the direction closest to the last known hand direction first.
+        let masks = buildMasks(img)
+        var kinds = ["blue", "dark"]
+        if let k = kind { kinds = k == "blue" ? ["blue", "dark"] : ["dark", "blue"] }
+        var used = 0
+        for k in kinds {
+            var seeds = seedsFor(k, masks)
+            if let up = lastUp { seeds.sort { angleDiff($0.up, up) < angleDiff($1.up, up) } }
+            for seed in seeds {
+                if used >= searchBudget { break }
+                used += 1
+                guard let (pts, p) = model.run(img, cx: seed.cx, cy: seed.cy, size: seed.size, upDeg: seed.up) else { continue }
+                if p >= acquireThreshold, shapeOK(pts), colourFraction(pts, masks, k) >= colourThreshold {
+                    let (cx, cy, size, up) = roiFrom(pts)
+                    var final = pts
+                    var presence = p
+                    if let (pts2, p2) = model.run(img, cx: cx, cy: cy, size: size, upDeg: up), p2 >= trackThreshold, shapeOK(pts2) {
+                        final = pts2; presence = max(p, p2)
+                    }
+                    previous = final
+                    kind = k
+                    lastUp = roiFrom(final).3
+                    return (final, .acquire, presence)
                 }
             }
-            cursor = (cursor + n) % candidates.count
+            if used >= searchBudget { break }
         }
-        if let (pts, p) = best {
-            let (cx, cy, size, up) = roiFrom(pts)
-            var final = pts, presence = p
-            if let (pts2, p2) = model.run(img, cx: cx, cy: cy, size: size, upDeg: up), p2 >= trackThreshold {
-                final = pts2; presence = max(p, p2)
-            }
-            previous = final
-            lostCount = 0
-            return (final, .acquire, presence)
-        }
-        lostCount += 1
         return (nil, .lost, 0)
     }
 }
